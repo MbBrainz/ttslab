@@ -1,19 +1,56 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AudioQueue } from "@/lib/inference/audio-queue";
-import { useInferenceWorker } from "@/lib/inference/use-inference-worker";
+import type { ModelState } from "@/components/model-status";
 import { useLlmWorker } from "@/lib/hooks/use-llm-worker";
 import { useVad } from "@/lib/hooks/use-vad";
-import type { ChatMessage, LlmModel } from "@/lib/inference/llm-types";
+import { AudioQueue } from "@/lib/inference/audio-queue";
 import { createDownloadTracker } from "@/lib/inference/download-tracker";
+import { fitMessagesToContext } from "@/lib/inference/llm-history";
+import { LlmLoadGuard } from "@/lib/inference/llm-load-guard";
+import {
+	type ChatMessage,
+	LlmLoadSupersededError,
+	type LlmModel,
+} from "@/lib/inference/llm-types";
 import type { DownloadProgress } from "@/lib/inference/types";
-import type { ModelState } from "@/components/model-status";
+import { useInferenceWorker } from "@/lib/inference/use-inference-worker";
 
 /** Strip emoji characters so TTS doesn't attempt to speak them. */
 function stripEmojis(text: string): string {
-	return text.replace(/[\p{Extended_Pictographic}\u{FE0F}\u{200D}]/gu, "").replace(/  +/g, " ");
+	return text
+		.replace(/\p{Extended_Pictographic}|\u{FE0F}|\u{200D}/gu, "")
+		.replace(/ {2,}/g, " ");
 }
+
+/**
+ * Extract a TTS-ready clause from the buffer. Fires on sentence ends (.!?)
+ * and clause boundaries (,;:—) to reduce time-to-first-audio.
+ */
+const extractClause = (
+	buffer: string,
+): { clause: string; rest: string } | null => {
+	// Sentence-ending punctuation (highest priority)
+	const sentenceMatch = buffer.match(/([.!?])\s/);
+	if (sentenceMatch) {
+		const idx = buffer.indexOf(sentenceMatch[0]) + 1;
+		return {
+			clause: buffer.slice(0, idx).trim(),
+			rest: buffer.slice(idx).trim(),
+		};
+	}
+	// Clause-level punctuation — only fire if we have enough words (>=4)
+	// to avoid tiny audio fragments
+	const clauseMatch = buffer.match(/([,;:\u2014])\s/);
+	if (clauseMatch) {
+		const idx = buffer.indexOf(clauseMatch[0]) + 1;
+		const candidate = buffer.slice(0, idx).trim();
+		if (candidate.split(/\s+/).length >= 4) {
+			return { clause: candidate, rest: buffer.slice(idx).trim() };
+		}
+	}
+	return null;
+};
 
 export type AgentPhase =
 	| "idle"
@@ -65,13 +102,23 @@ export function useVoiceAgent({
 	});
 
 	// Model states for UI
-	const [sttState, setSttState] = useState<ModelState>({ status: "not_loaded" });
-	const [llmState, setLlmState] = useState<ModelState>({ status: "not_loaded" });
-	const [ttsState, setTtsState] = useState<ModelState>({ status: "not_loaded" });
+	const [sttState, setSttState] = useState<ModelState>({
+		status: "not_loaded",
+	});
+	const [llmState, setLlmState] = useState<ModelState>({
+		status: "not_loaded",
+	});
+	const [ttsState, setTtsState] = useState<ModelState>({
+		status: "not_loaded",
+	});
 
 	const sttWorker = useInferenceWorker();
 	const ttsWorker = useInferenceWorker();
-	const { loadModel: llmLoad, generate: llmGenerate, cancel: llmCancel } = useLlmWorker();
+	const {
+		loadModel: llmLoad,
+		generate: llmGenerate,
+		cancel: llmCancel,
+	} = useLlmWorker();
 
 	const queueRef = useRef<AudioQueue | null>(null);
 	const conversationRef = useRef<ChatMessage[]>([]);
@@ -82,6 +129,18 @@ export function useVoiceAgent({
 	const ttsChainRef = useRef<Promise<void>>(Promise.resolve());
 	// Track which LLM model is currently loaded in the worker
 	const loadedLlmIdRef = useRef<string | null>(null);
+	// Latest selected model. loadLlm reads this instead of closing over the
+	// model object, so its identity stays stable across renders and the
+	// auto-reload effect below keys on the id string only — it cannot
+	// double-fire on object churn.
+	const llmModelRef = useRef(llmModel);
+	// One selection → one load: dedupes concurrent triggers for the same id
+	// (see LlmLoadGuard).
+	const llmLoadGuardRef = useRef(new LlmLoadGuard());
+
+	useEffect(() => {
+		llmModelRef.current = llmModel;
+	}, [llmModel]);
 
 	// Barge-in: track enqueued sentences and how many finished playing
 	const enqueuedSentencesRef = useRef<string[]>([]);
@@ -109,7 +168,11 @@ export function useVoiceAgent({
 						onProgress?.(p);
 					},
 				});
-				setSttState({ status: "ready", backend: result.backend, loadTime: result.loadTime });
+				setSttState({
+					status: "ready",
+					backend: result.backend,
+					loadTime: result.loadTime,
+				});
 				return result;
 			} catch (err) {
 				setSttState({
@@ -126,10 +189,16 @@ export function useVoiceAgent({
 
 	const loadLlm = useCallback(
 		async (onProgress?: (p: DownloadProgress) => void) => {
+			const model = llmModelRef.current;
+			// One selection → one load: a duplicate trigger for the id already in
+			// flight (effect re-run, drawer re-set, boot Retry racing the effect)
+			// is a no-op. A genuine switch to a different id always loads — the
+			// transports' epoch guards then cancel the superseded in-flight load.
+			if (!llmLoadGuardRef.current.begin(model.id)) return;
 			setLlmState({ status: "initializing" });
 			const tracker = createDownloadTracker();
 			try {
-				const result = await llmLoad(llmModel.id, llmModel.hfId, {
+				const result = await llmLoad(model, {
 					backend: "auto",
 					onProgress: (p) => {
 						const state = tracker.process(p);
@@ -137,12 +206,27 @@ export function useVoiceAgent({
 						onProgress?.(p);
 					},
 				});
-				loadedLlmIdRef.current = llmModel.id;
-				setLlmState({ status: "ready", backend: result.backend, loadTime: result.loadTime });
+				loadedLlmIdRef.current = model.id;
+				setLlmState({
+					status: "ready",
+					backend: result.backend,
+					loadTime: result.loadTime,
+				});
 				return result;
 			} catch (err) {
-				// Ignore cancellation from model-switch (transport rejects the old command)
-				if (err instanceof Error && err.message === "Cancelled by new command") return;
+				// Expected cancellations, not failures — the successor owns the
+				// state line, so a superseded tier must not flash "failed":
+				// - "Cancelled by new command": transformers.js worker rejected the
+				//   superseded command on model switch.
+				// - LlmLoadSupersededError: webllm/wllama load cancelled by a
+				//   genuinely newer load()/dispose().
+				if (
+					(err instanceof Error &&
+						err.message === "Cancelled by new command") ||
+					err instanceof LlmLoadSupersededError
+				) {
+					return;
+				}
 				setLlmState({
 					status: "error",
 					code: "LOAD_FAILED",
@@ -150,9 +234,11 @@ export function useVoiceAgent({
 					recoverable: true,
 				});
 				throw err;
+			} finally {
+				llmLoadGuardRef.current.end(model.id);
 			}
 		},
-		[llmLoad, llmModel],
+		[llmLoad],
 	);
 
 	const loadTts = useCallback(
@@ -168,7 +254,11 @@ export function useVoiceAgent({
 						onProgress?.(p);
 					},
 				});
-				setTtsState({ status: "ready", backend: result.backend, loadTime: result.loadTime });
+				setTtsState({
+					status: "ready",
+					backend: result.backend,
+					loadTime: result.loadTime,
+				});
 				return result;
 			} catch (err) {
 				setTtsState({
@@ -187,7 +277,11 @@ export function useVoiceAgent({
 		await Promise.all([loadStt(), loadLlm(), loadTts()]);
 	}, [loadStt, loadLlm, loadTts]);
 
-	// Auto-reload LLM when model selection changes while already loaded
+	// Auto-reload LLM when the selection changes while a model is already
+	// loaded. Both deps are stable per selection — llmModel.id is the id
+	// string (never the model object) and loadLlm reads the model from a ref —
+	// so this fires exactly once per genuine selection change, and the guard
+	// inside loadLlm dedupes anything racing it.
 	useEffect(() => {
 		if (loadedLlmIdRef.current && loadedLlmIdRef.current !== llmModel.id) {
 			loadLlm().catch(() => {});
@@ -214,7 +308,13 @@ export function useVoiceAgent({
 				if (abortRef.current) return;
 				try {
 					const ttsStart = performance.now();
-					const result = await ttsWorker.synthesize(ttsModel, sentence, ttsVoice, undefined, TTS_SPEED);
+					const result = await ttsWorker.synthesize(
+						ttsModel,
+						sentence,
+						ttsVoice,
+						undefined,
+						TTS_SPEED,
+					);
 					const ttsMs = performance.now() - ttsStart;
 					const duration = result.audio.length / result.sampleRate;
 					const rtf = duration > 0 ? ttsMs / 1000 / duration : null;
@@ -232,30 +332,10 @@ export function useVoiceAgent({
 		[ttsWorker, ttsModel, ttsVoice],
 	);
 
-	// Extract a TTS-ready clause from the buffer. Fires on sentence ends (.!?)
-	// and clause boundaries (,;:—) to reduce time-to-first-audio.
-	const extractClause = (buffer: string): { clause: string; rest: string } | null => {
-		// Sentence-ending punctuation (highest priority)
-		const sentenceMatch = buffer.match(/([.!?])\s/);
-		if (sentenceMatch) {
-			const idx = buffer.indexOf(sentenceMatch[0]) + 1;
-			return { clause: buffer.slice(0, idx).trim(), rest: buffer.slice(idx).trim() };
-		}
-		// Clause-level punctuation — only fire if we have enough words (>=4)
-		// to avoid tiny audio fragments
-		const clauseMatch = buffer.match(/([,;:\u2014])\s/);
-		if (clauseMatch) {
-			const idx = buffer.indexOf(clauseMatch[0]) + 1;
-			const candidate = buffer.slice(0, idx).trim();
-			if (candidate.split(/\s+/).length >= 4) {
-				return { clause: candidate, rest: buffer.slice(idx).trim() };
-			}
-		}
-		return null;
-	};
-
 	const runLocalLlm = useCallback(
-		(messages: ChatMessage[]): Promise<{ fullText: string; llmMs: number; tokensPerSec: number }> => {
+		(
+			messages: ChatMessage[],
+		): Promise<{ fullText: string; llmMs: number; tokensPerSec: number }> => {
 			return new Promise((resolve, reject) => {
 				let sentenceBuffer = "";
 				let fullText = "";
@@ -320,7 +400,7 @@ export function useVoiceAgent({
 			try {
 				const result = await sttWorker.transcribe(sttModel, audio, 16000);
 				transcript = result.text.trim();
-			} catch (err) {
+			} catch {
 				setPhase("listening");
 				return;
 			}
@@ -355,12 +435,21 @@ export function useVoiceAgent({
 			let llmMs: number;
 			let tokensPerSec: number | null = null;
 
+			// Cap the history sent to the LLM at the advertised context window
+			// (newest turns win). The worker enforces the same pin as a backstop;
+			// conversationRef keeps the full history for display and future turns.
+			const { kept } = fitMessagesToContext(
+				conversationRef.current,
+				llmModel.contextTokens,
+				{ maxNewTokens: 256 },
+			);
+
 			try {
-				const result = await runLocalLlm(conversationRef.current);
+				const result = await runLocalLlm(kept);
 				fullText = result.fullText;
 				llmMs = result.llmMs;
 				tokensPerSec = result.tokensPerSec;
-			} catch (err) {
+			} catch {
 				queueRef.current?.stop();
 				queueRef.current = null;
 				setPhase("listening");
@@ -411,7 +500,7 @@ export function useVoiceAgent({
 				setPhase("listening");
 			}
 		},
-		[sttWorker, sttModel, runLocalLlm],
+		[sttWorker, sttModel, runLocalLlm, llmModel.contextTokens],
 	);
 
 	// --- VAD ---
@@ -432,14 +521,20 @@ export function useVoiceAgent({
 
 				// Add truncated assistant turn to context (if any text was spoken)
 				if (spokenText) {
-					conversationRef.current.push({ role: "assistant", content: spokenText });
-					setConversation(prev => [...prev, {
-						id: crypto.randomUUID(),
-						role: "assistant" as const,
+					conversationRef.current.push({
+						role: "assistant",
 						content: spokenText,
-						timestamp: Date.now(),
-						interrupted: true,
-					}]);
+					});
+					setConversation((prev) => [
+						...prev,
+						{
+							id: crypto.randomUUID(),
+							role: "assistant" as const,
+							content: spokenText,
+							timestamp: Date.now(),
+							interrupted: true,
+						},
+					]);
 				}
 
 				// Stop everything
